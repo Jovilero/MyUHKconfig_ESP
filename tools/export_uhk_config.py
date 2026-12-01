@@ -8,7 +8,7 @@ Flujo:
        con la lectura y devuelve datos corruptos.
     3. Lee la configuración del teclado varias veces hasta obtener lecturas idénticas.
     4. La decodifica a JSON con el código de serialización del propio Agent.
-    5. Si cambió respecto al último commit: commit (convencional, en español) y push.
+    5. Si cambió respecto a lo publicado: commit (convencional, en español) y push.
 
 Solo LEE del teclado: nunca escribe en él.
 
@@ -28,14 +28,17 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 LOGGER = logging.getLogger("export_uhk_config")
 
@@ -46,6 +49,8 @@ DECODER_SCRIPT = TOOLS_DIR / "decode_uhk_config.mjs"
 
 AGENT_REPO_URL = "https://github.com/UltimateHackingKeyboard/agent.git"
 DEFAULT_AGENT_TAG = "v11.0.0"
+# Un tag de git es mutable: se fija también el commit esperado (se amplía al subir de versión).
+AGENT_TAG_COMMITS = {"v11.0.0": "02dfe3d3e9c70bd83638d5feb37462a865fbb399"}
 NODE_MAJOR = 24
 NODE_DIST_URL = f"https://nodejs.org/dist/latest-v{NODE_MAJOR}.x"
 DEFAULT_DEVICE = "uhk60v2"
@@ -53,6 +58,11 @@ DEFAULT_DEVICE = "uhk60v2"
 # Paquetes del monorepo de Agent necesarios para leer y decodificar la configuración.
 PACKAGES_TO_BUILD = ("uhk-common", "kboot", "mcumgr", "uhk-usb")
 PACKAGES_TO_INSTALL = (*PACKAGES_TO_BUILD, "usb")
+# Súbelo si cambian PACKAGES_TO_BUILD o el proceso de compilación: invalida la caché antigua.
+CACHE_SCHEMA = 2
+
+# Campos que cambian en cada actualización y no contienen datos del usuario.
+VOLATILE_KEYS = frozenset({"lastSaveAgentTag", "lastSaveFirmwareTag"})
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -110,19 +120,35 @@ def find_stable_read(read_once: Callable[[], bytes], required: int, max_attempts
     )
 
 
-def macro_texts(config: dict | None) -> set[str]:
-    """Todos los textos que escriben las macros (el repo es público: conviene revisarlos)."""
-    texts: set[str] = set()
-    for macro in (config or {}).get("macros", []):
-        for action in macro.get("macroActions", []):
-            if isinstance(action.get("text"), str):
-                texts.add(action["text"])
-    return texts
+def all_strings(node: Any, ignore_keys: frozenset[str] = VOLATILE_KEYS) -> set[str]:
+    """Todos los textos del JSON (valores y claves), salvo los campos volátiles de versión.
+
+    El repositorio es público: cualquier texto libre nuevo (macros de texto, de comando,
+    nombres, descripciones...) debe revisarse antes de publicarse.
+    """
+    if isinstance(node, str):
+        return {node}
+    found: set[str] = set()
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key not in ignore_keys:
+                found |= all_strings(value, ignore_keys)
+    elif isinstance(node, list):
+        for item in node:
+            found |= all_strings(item, ignore_keys)
+    return found
 
 
-def new_macro_texts(old_config: dict | None, new_config: dict) -> list[str]:
-    """Textos de macros presentes en la configuración nueva y ausentes en la anterior."""
-    return sorted(macro_texts(new_config) - macro_texts(old_config))
+def new_strings(published: dict | None, candidate: dict) -> list[str]:
+    """Textos presentes en la configuración nueva y ausentes en la ya publicada."""
+    return sorted(all_strings(candidate) - all_strings(published))
+
+
+def positive_int_at_least_two(value: str) -> int:
+    number = int(value)
+    if number < 2:
+        raise argparse.ArgumentTypeError("debe ser >= 2: con menos no hay protección contra lecturas corruptas")
+    return number
 
 
 # --------------------------------------------------------------------------- entorno
@@ -132,7 +158,7 @@ def default_cache_dir() -> Path:
     """Caché fuera del repo, configurable con UHK_TOOLS_CACHE (válida en Windows y Linux)."""
     override = os.environ.get("UHK_TOOLS_CACHE")
     if override:
-        return Path(override)
+        return Path(override).expanduser()
     if platform.system() == "Windows":
         base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
     else:
@@ -148,18 +174,30 @@ def run(command: list[str], *, cwd: Path | None = None, env: dict[str, str] | No
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
+def remove_tree(path: Path) -> None:
+    """rmtree que también borra los ficheros de solo lectura de .git (Windows)."""
+    def make_writable_and_retry(func: Callable[[str], object], target: str, _error: object) -> None:
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+
+    option = {"onexc": make_writable_and_retry} if sys.version_info >= (3, 12) else {"onerror": make_writable_and_retry}
+    shutil.rmtree(path, **option)
+
+
 def download_verified(url: str, destination: Path, expected_sha256: str) -> None:
     """Descarga `url` y solo conserva el fichero si su SHA256 coincide."""
     partial = destination.with_suffix(destination.suffix + ".part")
     digest = hashlib.sha256()
-    with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as handle:  # noqa: S310
-        while chunk := response.read(1 << 20):
-            digest.update(chunk)
-            handle.write(chunk)
-    if digest.hexdigest() != expected_sha256:
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as handle:  # noqa: S310
+            while chunk := response.read(1 << 20):
+                digest.update(chunk)
+                handle.write(chunk)
+        if digest.hexdigest() != expected_sha256:
+            raise ExportError(f"SHA256 incorrecto al descargar {url}")
+        partial.replace(destination)
+    finally:
         partial.unlink(missing_ok=True)
-        raise ExportError(f"SHA256 incorrecto al descargar {url}")
-    partial.replace(destination)
 
 
 def fetch_text(url: str) -> str:
@@ -167,29 +205,53 @@ def fetch_text(url: str) -> str:
         return response.read().decode("utf-8")
 
 
-def ensure_node(cache_dir: Path) -> Path:
-    """Instala (si falta) un Node portable verificado y devuelve la ruta a su ejecutable."""
+def node_executable(node_root: Path) -> Path:
+    return node_root / ("node.exe" if platform.system() == "Windows" else "bin/node")
+
+
+def cached_node(cache_dir: Path) -> Path | None:
+    """Node ya instalado y completo (el más reciente), sin necesitar red."""
+    candidates = sorted((cache_dir / "node").glob(f"node-v{NODE_MAJOR}.*"), reverse=True)
+    for node_root in candidates:
+        if (node_root / ".complete").exists() and node_executable(node_root).exists():
+            return node_executable(node_root)
+    return None
+
+
+def ensure_node(cache_dir: Path, *, update: bool = False) -> Path:
+    """Devuelve un Node portable verificado; solo usa la red si no hay uno o con `update`."""
+    existing = cached_node(cache_dir)
+    if existing and not update:
+        return existing
+
     suffix = node_platform_suffix(platform.system(), platform.machine())
     file_name, expected_sha = parse_shasums(fetch_text(f"{NODE_DIST_URL}/SHASUMS256.txt"), suffix)
     node_root = cache_dir / "node" / re.sub(r"\.(zip|tar\.xz)$", "", file_name)
-    node_exe = node_root / ("node.exe" if platform.system() == "Windows" else "bin/node")
-    if node_exe.exists():
-        return node_exe
+    if (node_root / ".complete").exists():
+        return node_executable(node_root)
 
-    LOGGER.info("Descargando %s (verificado por SHA256)...", file_name)
-    node_root.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=cache_dir) as tmp:
-        archive = Path(tmp) / file_name
+    LOGGER.info("Descargando %s (integridad verificada por SHA256)...", file_name)
+    node_parent = node_root.parent
+    node_parent.mkdir(parents=True, exist_ok=True)
+    if node_root.exists():  # restos de una instalación interrumpida
+        remove_tree(node_root)
+    with tempfile.TemporaryDirectory(dir=node_parent) as tmp:
+        tmp_path = Path(tmp)
+        archive = tmp_path / file_name
         download_verified(f"{NODE_DIST_URL}/{file_name}", archive, expected_sha)
+        extract_dir = tmp_path / "extracted"
         if file_name.endswith(".zip"):
             with zipfile.ZipFile(archive) as bundle:
-                bundle.extractall(node_root.parent)
+                bundle.extractall(extract_dir)
         else:
+            if not hasattr(tarfile, "data_filter"):
+                raise ExportError("Este Python no soporta extracción segura de tar: actualízalo.")
             with tarfile.open(archive) as bundle:
-                bundle.extractall(node_root.parent, filter="data")
-    if not node_exe.exists():
-        raise ExportError(f"Node descargado pero no encontrado en {node_exe}")
-    return node_exe
+                bundle.extractall(extract_dir, filter="data")
+        extracted_root = extract_dir / node_root.name
+        (extracted_root / ".complete").write_text("ok\n", encoding="utf-8")
+        extracted_root.rename(node_root)  # atómico: o está completo o no existe
+    return node_executable(node_root)
 
 
 def tool_env(node_exe: Path) -> dict[str, str]:
@@ -203,13 +265,23 @@ def ensure_agent_build(cache_dir: Path, node_exe: Path, agent_tag: str) -> Path:
     """Clona y compila Agent en `agent_tag` (una sola vez). Devuelve la raíz del código."""
     source = cache_dir / "agent-src"
     marker = source / ".built-tag"
-    if marker.exists() and marker.read_text(encoding="utf-8").strip() == agent_tag:
+    marker_value = f"{agent_tag}|{CACHE_SCHEMA}"
+    if marker.exists() and marker.read_text(encoding="utf-8").strip() == marker_value:
         return source
 
     if source.exists():
-        shutil.rmtree(source)
+        remove_tree(source)
     LOGGER.info("Clonando UHK Agent %s...", agent_tag)
     run(["git", "clone", "--quiet", "--depth", "1", "--branch", agent_tag, AGENT_REPO_URL, str(source)])
+
+    expected_commit = AGENT_TAG_COMMITS.get(agent_tag)
+    actual_commit = run(["git", "-C", str(source), "rev-parse", "HEAD"]).stdout.strip()
+    if expected_commit and actual_commit != expected_commit:
+        remove_tree(source)
+        raise ExportError(f"El tag {agent_tag} apunta a {actual_commit[:12]}, no al commit esperado "
+                          f"{expected_commit[:12]}: no se compila.")
+    if not expected_commit:
+        LOGGER.warning("Aviso: no hay commit de referencia para %s (commit %s).", agent_tag, actual_commit[:12])
 
     npm = str(node_exe.parent / ("npm.cmd" if platform.system() == "Windows" else "npm"))
     env = tool_env(node_exe)
@@ -223,7 +295,7 @@ def ensure_agent_build(cache_dir: Path, node_exe: Path, agent_tag: str) -> Path:
     for package in PACKAGES_TO_BUILD:
         run([npm, "run", "build"], cwd=source / "packages" / package, env=env)
 
-    marker.write_text(agent_tag + "\n", encoding="utf-8")
+    marker.write_text(marker_value + "\n", encoding="utf-8")
     return source
 
 
@@ -237,15 +309,29 @@ def is_agent_running() -> bool:
                                 capture_output=True, check=True)
         return b"UHK Agent.exe" in result.stdout
     result = subprocess.run(["pgrep", "-x", "-i", "UHK Agent|uhk-agent"], capture_output=True, text=True)
+    if result.returncode not in (0, 1):
+        raise ExportError(f"No se pudo comprobar si UHK Agent está abierto (pgrep: {result.stderr.strip()})")
     return result.returncode == 0
 
 
-def close_agent() -> None:
-    LOGGER.info("Cerrando UHK Agent...")
+def close_agent(*, force: bool, wait_seconds: float = 10.0) -> None:
+    """Cierra Agent con una petición normal; solo fuerza el cierre si se pide expresamente.
+
+    Un cierre forzado en mitad de una escritura podría dejar la configuración del teclado a medias.
+    """
+    LOGGER.info("Cerrando UHK Agent%s...", " (forzado)" if force else "")
     if platform.system() == "Windows":
-        subprocess.run(["taskkill", "/F", "/IM", "UHK Agent.exe"], capture_output=True, text=True)
+        command = ["taskkill", *(["/F"] if force else []), "/IM", "UHK Agent.exe"]
     else:
-        subprocess.run(["pkill", "-x", "-i", "UHK Agent|uhk-agent"], capture_output=True, text=True)
+        command = ["pkill", "-KILL" if force else "-TERM", "-x", "-i", "UHK Agent|uhk-agent"]
+    subprocess.run(command, capture_output=True)
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        if not is_agent_running():
+            return
+        time.sleep(0.5)
+    raise ExportError("UHK Agent no se cerró (quizá esté minimizado en la bandeja). Ciérralo desde ahí "
+                      "o repite con --force-close.")
 
 
 def read_config_once(node_exe: Path, source: Path, device: str, workdir: Path) -> bytes:
@@ -263,6 +349,8 @@ def read_config_once(node_exe: Path, source: Path, device: str, workdir: Path) -
             f"No se pudo leer el teclado ('{device}'). ¿Está conectado y UHK Agent cerrado?\n"
             f"{(error.stderr or error.stdout or '').strip()[-400:]}"
         ) from error
+    if not output.exists():
+        raise ExportError("La lectura terminó sin generar datos del teclado.")
     return output.read_bytes()
 
 
@@ -290,11 +378,54 @@ def git(*args: str, input_text: str | None = None) -> str:
     return run(["git", "-C", str(REPO_ROOT), *args], input_text=input_text).stdout
 
 
-def committed_config() -> dict | None:
+def has_upstream() -> bool:
+    return subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "--abbrev-ref", "@{u}"],
+                          capture_output=True).returncode == 0
+
+
+def published_config() -> dict | None:
+    """Configuración ya publicada: la del remoto si hay upstream, si no la de HEAD."""
+    refs = ["@{u}", "HEAD"] if has_upstream() else ["HEAD"]
+    for ref in refs:
+        try:
+            return json.loads(git("show", f"{ref}:{OUTPUT_FILE.name}"))
+        except (subprocess.CalledProcessError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def count_commits(revision_range: str) -> int:
+    return int(git("rev-list", "--count", revision_range).strip())
+
+
+def sync_with_remote() -> None:
+    """Trae el remoto y avanza en fast-forward: trabajas en dos máquinas y un push rechazado
+    por non-fast-forward es el fallo más probable."""
+    if not has_upstream():
+        return
     try:
-        return json.loads(git("show", f"HEAD:{OUTPUT_FILE.name}"))
+        git("fetch", "--quiet", "origin")
     except subprocess.CalledProcessError:
-        return None
+        LOGGER.warning("Aviso: no se pudo contactar con el remoto (fetch); se trabaja con lo local.")
+        return
+    if count_commits("HEAD..@{u}") > 0:
+        try:
+            git("merge", "--ff-only", "@{u}")
+        except subprocess.CalledProcessError as error:
+            raise ExportError("La rama local y el remoto han divergido: resuélvelo a mano antes de exportar.") from error
+        LOGGER.info("Rama local actualizada desde el remoto (fast-forward).")
+
+
+def push_current_branch() -> None:
+    branch = git("branch", "--show-current").strip()
+    if not branch:
+        raise ExportError("Estás en 'detached HEAD': cambia a una rama antes de hacer push.")
+    try:
+        git("push", "origin", branch)
+    except subprocess.CalledProcessError as error:
+        raise ExportError(f"El commit está creado en local, pero el push falló. Reintenta con 'git push origin "
+                          f"{branch}' o vuelve a ejecutar este script.\n{(error.stderr or '').strip()[-300:]}") from error
+    LOGGER.info("Subido a origin/%s.", branch)
 
 
 def build_commit_message(config: dict, reads: int) -> str:
@@ -308,32 +439,44 @@ def build_commit_message(config: dict, reads: int) -> str:
     )
 
 
-def commit_and_push(config: dict, text: str, reads: int, *, push: bool, allow_new_macro_text: bool) -> int:
+def commit_and_push(config: dict, text: str, reads: int, *, push: bool, allow_new_text: bool) -> int:
     if git("status", "--porcelain").strip():
         raise ExportError("El árbol de git no está limpio. Commitea o descarta los cambios antes de exportar.")
 
-    new_texts = new_macro_texts(committed_config(), config)
-    if new_texts and not allow_new_macro_text:
-        LOGGER.error("Hay textos de macros nuevos y el repositorio es PÚBLICO:")
-        for item in new_texts:
+    sync_with_remote()
+
+    fresh = sorted(all_strings(config) - all_strings(published_config()))
+    if fresh and not allow_new_text:
+        LOGGER.error("Hay textos nuevos en la configuración y el repositorio es PÚBLICO:")
+        for item in fresh:
             LOGGER.error("  %r", item)
-        LOGGER.error("Revísalos y repite con --allow-new-macro-text si no contienen nada privado.")
+        LOGGER.error("Revísalos y repite con --allow-new-text si no contienen nada privado.")
         return EXIT_NEEDS_CONFIRMATION
 
     OUTPUT_FILE.write_text(text, encoding="utf-8", newline="\n")
-    if not git("status", "--porcelain", "--", OUTPUT_FILE.name).strip():
-        LOGGER.info("Sin cambios respecto al último commit: nada que subir.")
-        return EXIT_OK
-
     git("add", OUTPUT_FILE.name)
-    git("commit", "-F", "-", input_text=build_commit_message(config, reads))
-    LOGGER.info("Commit creado: %s", git("log", "--oneline", "-1").strip())
-    if push:
-        branch = git("branch", "--show-current").strip()
-        git("push", "origin", branch)
-        LOGGER.info("Subido a origin/%s.", branch)
+    # Se mira lo que realmente queda en el índice: git normaliza los finales de línea al añadir,
+    # así que un fichero "modificado" solo por eso no genera commit.
+    if git("diff", "--cached", "--name-only", "--", OUTPUT_FILE.name).strip():
+        try:
+            git("commit", "-F", "-", input_text=build_commit_message(config, reads))
+        except subprocess.CalledProcessError as error:
+            git("restore", "--staged", "--worktree", "--", OUTPUT_FILE.name)  # no dejar el árbol sucio
+            raise ExportError(f"El commit falló (¿hook de pre-commit o identidad de git sin configurar?). "
+                              f"El fichero se ha restaurado.\n{(error.stderr or '').strip()[-300:]}") from error
+        LOGGER.info("Commit creado: %s", git("log", "--oneline", "-1").strip())
     else:
+        git("restore", "--staged", "--worktree", "--", OUTPUT_FILE.name)  # deja el árbol limpio
+        LOGGER.info("La configuración no ha cambiado respecto al último commit.")
+
+    if not push:
         LOGGER.info("Sin push (--no-push).")
+        return EXIT_OK
+    # Un push que falló en una ejecución anterior deja commits sin subir: se reintentan aquí.
+    if not has_upstream() or count_commits("@{u}..HEAD") > 0:
+        push_current_branch()
+    else:
+        LOGGER.info("Nada que subir: el remoto ya está al día.")
     return EXIT_OK
 
 
@@ -346,53 +489,63 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="uhk60 | uhk60v2 | uhk80-right | uhk80-left (por defecto: %(default)s)")
     parser.add_argument("--agent-tag", default=DEFAULT_AGENT_TAG,
                         help="Versión de Agent cuyo código decodifica (por defecto: %(default)s)")
-    parser.add_argument("--reads", type=int, default=3, help="Lecturas idénticas consecutivas exigidas")
+    parser.add_argument("--reads", type=positive_int_at_least_two, default=3,
+                        help="Lecturas idénticas consecutivas exigidas (mínimo 2)")
     parser.add_argument("--max-attempts", type=int, default=10, help="Máximo de lecturas antes de rendirse")
-    parser.add_argument("--close-agent", action="store_true", help="Cierra UHK Agent si está abierto")
+    parser.add_argument("--close-agent", action="store_true", help="Cierra UHK Agent (petición normal) si está abierto")
+    parser.add_argument("--force-close", action="store_true", help="Fuerza el cierre de Agent (último recurso)")
+    parser.add_argument("--update-node", action="store_true", help="Busca y descarga un Node 24 más reciente")
     parser.add_argument("--no-push", action="store_true", help="Commitea pero no hace push")
     parser.add_argument("--dry-run", action="store_true", help="No toca el repo; deja el JSON en la caché")
-    parser.add_argument("--allow-new-macro-text", action="store_true",
-                        help="Permite subir textos de macros nuevos (revísalos antes: el repo es público)")
+    parser.add_argument("--allow-new-text", action="store_true",
+                        help="Permite publicar textos nuevos (revísalos antes: el repo es público)")
     parser.add_argument("--cache-dir", type=Path, default=default_cache_dir(), help="Caché de herramientas")
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser.parse_args(argv)
 
 
+def run_export(args: argparse.Namespace) -> int:
+    args.cache_dir.mkdir(parents=True, exist_ok=True)
+    node_exe = ensure_node(args.cache_dir, update=args.update_node)
+    source = ensure_agent_build(args.cache_dir, node_exe, args.agent_tag)
+
+    if is_agent_running():
+        if not (args.close_agent or args.force_close):
+            raise ExportError("UHK Agent está abierto y corrompería la lectura. Ciérralo o usa --close-agent.")
+        close_agent(force=args.force_close)
+
+    LOGGER.info("Leyendo el teclado (solo lectura)...")
+    with tempfile.TemporaryDirectory(dir=args.cache_dir) as tmp:
+        workdir = Path(tmp)
+        binary, reads = find_stable_read(
+            lambda: read_config_once(node_exe, source, args.device, workdir), args.reads, args.max_attempts)
+        config, text = decode_config(node_exe, source, binary, workdir)
+
+    if args.dry_run:
+        preview = args.cache_dir / "last-export.json"
+        preview.write_text(text, encoding="utf-8", newline="\n")
+        LOGGER.info("Dry-run: JSON en %s (el repo no se ha tocado).", preview)
+        return EXIT_OK
+    return commit_and_push(config, text, reads, push=not args.no_push, allow_new_text=args.allow_new_text)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     for stream in (sys.stdout, sys.stderr):  # evita mojibake en consolas de Windows
-        stream.reconfigure(encoding="utf-8")
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(message)s")
     try:
-        args.cache_dir.mkdir(parents=True, exist_ok=True)
-        node_exe = ensure_node(args.cache_dir)
-        source = ensure_agent_build(args.cache_dir, node_exe, args.agent_tag)
-
-        if is_agent_running():
-            if not args.close_agent:
-                raise ExportError("UHK Agent está abierto y corrompería la lectura. Ciérralo o usa --close-agent.")
-            close_agent()
-
-        LOGGER.info("Leyendo el teclado (solo lectura)...")
-        with tempfile.TemporaryDirectory(dir=args.cache_dir) as tmp:
-            workdir = Path(tmp)
-            binary, reads = find_stable_read(
-                lambda: read_config_once(node_exe, source, args.device, workdir), args.reads, args.max_attempts)
-            config, text = decode_config(node_exe, source, binary, workdir)
-
-        if args.dry_run:
-            preview = args.cache_dir / "last-export.json"
-            preview.write_text(text, encoding="utf-8", newline="\n")
-            LOGGER.info("Dry-run: JSON en %s (el repo no se ha tocado).", preview)
-            return EXIT_OK
-        return commit_and_push(config, text, reads, push=not args.no_push,
-                               allow_new_macro_text=args.allow_new_macro_text)
+        return run_export(args)
     except ExportError as error:
         LOGGER.error("ERROR: %s", error)
-        return EXIT_ERROR
     except subprocess.CalledProcessError as error:
         LOGGER.error("ERROR al ejecutar %s:\n%s", error.cmd, (error.stderr or error.stdout or "").strip()[-600:])
-        return EXIT_ERROR
+    except OSError as error:  # red caída, git/npm no instalado, disco...
+        LOGGER.error("ERROR del sistema o de red: %s", error)
+    except (ValueError, KeyError) as error:  # JSON inesperado del decodificador
+        LOGGER.error("ERROR: datos inesperados al procesar la configuración (%s: %s)", type(error).__name__, error)
+    return EXIT_ERROR
 
 
 if __name__ == "__main__":
